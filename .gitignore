@@ -1,0 +1,17 @@
+# Build output
+bin/
+obj/
+publish/
+
+# Secrets - never commit
+appsettings.Local.json
+*.pubxml.user
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Local tool settings
+.claude/
