@@ -3,8 +3,16 @@ using System.Net.Http;
 
 namespace OFACSdnService;
 
-public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFactory httpFactory) : BackgroundService
+public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFactory httpFactory,
+                    IHostApplicationLifetime lifetime) : BackgroundService
 {
+    // "RunOnce": true = do one pass and exit (for a scheduler such as an Azure triggered WebJob).
+    // Exit code 0 when every list succeeded, 1 when any list or the run itself failed.
+    private readonly bool _runOnce = bool.TryParse(config["RunOnce"], out var once) && once;
+
+    private readonly List<string> _failed = [];
+    private bool _tablesReady;
+
     private readonly string _connStr       = config.GetConnectionString("DefaultConnection") ?? throw new InvalidOperationException("Connection string missing");
     private readonly TimeSpan _runInterval = TimeSpan.FromHours(double.Parse(config["RunIntervalHours"] ?? "24"));
 
@@ -47,19 +55,33 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
         }
         var reason = zeroReason ?? "No entries found: the site may be blocking requests or its page/file has changed. Old data kept.";
         logger.LogWarning("[{Name}] {Reason}", name, reason);
-        await db.SaveLogAsync(name, url, 0, 0, "Failed", startTime, reason);
+        await LogFailedAsync(db, name, url, startTime, reason);
+    }
+
+    // Every failed list goes to the log with its error message and counts towards the run's exit code
+    private async Task LogFailedAsync(DatabaseHelper db, string name, string url, DateTime startTime, string message)
+    {
+        _failed.Add(name);
+        await db.SaveLogAsync(name, url, 0, 0, "Failed", startTime, message);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("OFAC SDN Service started. Interval: {Hours}h", _runInterval.TotalHours);
+        logger.LogInformation("OFAC SDN Service started. Mode: {Mode}", _runOnce ? "run once"
+            : _runAtTimes.Length > 0 ? "daily at " + string.Join(", ", _runAtTimes.Select(t => t.ToString(@"hh\:mm")))
+            : $"every {_runInterval.TotalHours}h");
 
         ServicePointManager.Expect100Continue = true;
         ServicePointManager.SecurityProtocol  = SecurityProtocolType.Tls12;
         ServicePointManager.ServerCertificateValidationCallback = (_, _, _, _) => true;
 
-        var db = new DatabaseHelper(_connStr);
-        await db.EnsureTablesAsync();
+        if (_runOnce)
+        {
+            var ok = await RunPassSafeAsync(stoppingToken);
+            Environment.ExitCode = ok ? 0 : 1;
+            lifetime.StopApplication();
+            return;
+        }
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -67,9 +89,55 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
             {
                 var next = NextRunTime();
                 logger.LogInformation("Next run at {Next:dd MMM yyyy HH:mm}", next);
-                await Task.Delay(next - DateTime.Now, stoppingToken);
+                await WaitUntilAsync(next, stoppingToken);
             }
 
+            await RunPassSafeAsync(stoppingToken);
+
+            if (_runAtTimes.Length == 0) await Task.Delay(_runInterval, stoppingToken);
+        }
+    }
+
+    // Checks the wall clock at least once a minute. One long Task.Delay drifts when the PC sleeps (the timer
+    // stops counting), so runs landed at random times; this runs on time, or right after waking if it was missed.
+    private static async Task WaitUntilAsync(DateTime when, CancellationToken ct)
+    {
+        while (DateTime.Now < when)
+            await Task.Delay(TimeSpan.FromSeconds(Math.Clamp((when - DateTime.Now).TotalSeconds, 1, 60)), ct);
+    }
+
+    // One pass over all lists. An error that stops the whole run (database unreachable, crash) is also written
+    // to the log as a "SERVICE RUN" row with its message. Returns true only when nothing failed.
+    private async Task<bool> RunPassSafeAsync(CancellationToken stoppingToken)
+    {
+        _failed.Clear();
+        var started = DateTime.Now;
+        var db = new DatabaseHelper(_connStr);
+        try
+        {
+            if (!_tablesReady) { await db.EnsureTablesAsync(); _tablesReady = true; }
+            await RunPassAsync(db, stoppingToken);
+        }
+        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+        {
+            logger.LogError(ex, "Run stopped by an error");
+            try { await LogFailedAsync(db, "SERVICE RUN", "", started, ex.Message); }
+            catch (Exception logEx)   // LogFailedAsync has already counted it; only the log row is missing
+            {
+                logger.LogError(logEx, "Could not write the failure to tbl_goBAL_data_Log");
+            }
+        }
+
+        if (_failed.Count > 0)
+            logger.LogError("Run finished with {Count} failure(s): {Lists}", _failed.Count, string.Join(", ", _failed));
+        else
+            logger.LogInformation("Run finished: all lists succeeded");
+        return _failed.Count == 0;
+    }
+
+    private async Task RunPassAsync(DatabaseHelper db, CancellationToken stoppingToken)
+    {
+        {
             var lists = new[]
             {
                 ("OFAC",          config["Lists:OfacUrl"]         ?? ""),
@@ -109,7 +177,7 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
                     logger.LogError(ex, "[{Name}] Error processing list", name);
-                    await db.SaveLogAsync(name, url, 0, 0, "Failed", startTime, ex.Message);
+                    await LogFailedAsync(db, name, url, startTime, ex.Message);
                 }
             }
 
@@ -135,7 +203,7 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
                     logger.LogError(ex, "[VARA] Error processing list");
-                    await db.SaveLogAsync("VARA", varaUrl, 0, 0, "Failed", startTime, ex.Message);
+                    await LogFailedAsync(db, "VARA", varaUrl, startTime, ex.Message);
                 }
             }
 
@@ -181,7 +249,7 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
                     logger.LogError(ex, "[SCA/CMA] Error processing list");
-                    await db.SaveLogAsync("SCA/CMA", scaUrl, 0, 0, "Failed", startTime, ex.Message);
+                    await LogFailedAsync(db, "SCA/CMA", scaUrl, startTime, ex.Message);
                 }
             }
 
@@ -212,11 +280,9 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
                     logger.LogError(ex, "[UAE LOCAL LIST] Error processing list");
-                    await db.SaveLogAsync("UAE LOCAL LIST", fileUrl, 0, 0, "Failed", startTime, ex.Message);
+                    await LogFailedAsync(db, "UAE LOCAL LIST", fileUrl, startTime, ex.Message);
                 }
             }
-
-            if (_runAtTimes.Length == 0) await Task.Delay(_runInterval, stoppingToken);
         }
     }
 }
