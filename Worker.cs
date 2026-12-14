@@ -71,9 +71,6 @@ public class Worker(ILogger<Worker> logger, IConfiguration config, IHttpClientFa
             : _runAtTimes.Length > 0 ? "daily at " + string.Join(", ", _runAtTimes.Select(t => t.ToString(@"hh\:mm")))
             : $"every {_runInterval.TotalHours}h");
 
-        ServicePointManager.Expect100Continue = true;
-        ServicePointManager.SecurityProtocol  = SecurityProtocolType.Tls12;
-        ServicePointManager.ServerCertificateValidationCallback = (_, _, _, _) => true;
 
         if (_runOnce)
         {

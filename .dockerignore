@@ -1,0 +1,4 @@
+bin/
+obj/
+.git/
+appsettings.Local.json
